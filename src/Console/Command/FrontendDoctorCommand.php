@@ -14,6 +14,7 @@ use Magento\Framework\App\Area;
 use Magento\Framework\App\Config\ScopeConfigInterface;
 use Magento\Framework\App\Filesystem\DirectoryList;
 use Magento\Framework\App\State;
+use Magento\Framework\Exception\LocalizedException;
 use Magento\Framework\Filesystem\DriverInterface;
 use Magento\Framework\Module\ModuleListInterface;
 use Magento\Framework\ObjectManager\ConfigLoaderInterface;
@@ -21,6 +22,7 @@ use Magento\Store\Model\ScopeInterface;
 use Magento\Store\Model\StoreManagerInterface;
 use MageObsidian\ModernFrontend\Api\Data\ConfigInterface;
 use MageObsidian\ModernFrontend\Api\ConfigManagerInterface;
+use MageObsidian\ModernFrontend\Api\EdgeCacheCapabilitiesInterface;
 use MageObsidian\ModernFrontend\Model\Config\ConfigProvider;
 use MageObsidian\ModernFrontend\Service\Cms\DeltaStylesheet;
 use MageObsidian\ModernFrontend\Service\Cms\TailwindCli;
@@ -28,6 +30,7 @@ use MageObsidian\ModernFrontend\Service\Dev\AdobeCommerceInventory;
 use MageObsidian\ModernFrontend\Service\Dev\CheckResult;
 use MageObsidian\ModernFrontend\Service\Dev\DevDiagnostics;
 use MageObsidian\ModernFrontend\Service\Dev\HttpProberInterface;
+use MageObsidian\ModernFrontend\Service\Dev\ModuleCoverageProvider;
 use MageObsidian\ModernFrontend\Service\Dev\ProbeResult;
 use MageObsidian\ModernFrontendCli\Utils\CustomSymfonyStyle;
 use Symfony\Component\Console\Command\Command;
@@ -59,12 +62,12 @@ class FrontendDoctorCommand extends Command
 
     private const VITE_INSTALLED_ENGINE_PATH = 'vite/node_modules/mage-obsidian/package.json';
 
-    private const XML_PATH_CACHING_APPLICATION = 'system/full_page_cache/caching_application';
+    private const VITE_INSTALLED_OXIDE_PATH = 'vite/node_modules/@tailwindcss/oxide/package.json';
 
+    private const ROOT_INSTALLED_OXIDE_PATH = 'node_modules/@tailwindcss/oxide/package.json';
+
+    private const VITE_PNPM_STORE_PATH = 'vite/node_modules/.pnpm';
     private const XML_PATH_CURRENCY_ALLOW = 'currency/options/allow';
-
-    /** Value of Magento\PageCache\Model\Config::VARNISH, inlined to avoid the module dependency. */
-    private const CACHING_APPLICATION_VARNISH = 2;
 
     public function __construct(
         private readonly State $state,
@@ -80,7 +83,9 @@ class FrontendDoctorCommand extends Command
         private readonly TailwindCli $tailwind,
         private readonly DeltaStylesheet $cmsDelta,
         private readonly ModuleListInterface $moduleList,
-        private readonly AdobeCommerceInventory $adobeCommerce
+        private readonly AdobeCommerceInventory $adobeCommerce,
+        private readonly ?ModuleCoverageProvider $moduleCoverage = null,
+        private readonly ?EdgeCacheCapabilitiesInterface $edgeCacheCapabilities = null
     ) {
         parent::__construct();
     }
@@ -116,22 +121,19 @@ class FrontendDoctorCommand extends Command
             $this->diagnostics->evaluateDevServer($hmrEnabled, $devProbe),
             $this->diagnostics->evaluateEnv($this->findMissingEnvVars($env)),
             $this->diagnostics->evaluatePageCacheVary(
-                $this->isVarnishEnabled(),
+                $this->edgeHandlesVary(),
                 $this->diagnostics->resolvePageCacheIdentifier(
                     $this->diConfigLoader->load(Area::AREA_FRONTEND)
                 ),
                 $this->findVaryingDimensions()
             ),
-            $this->diagnostics->evaluateTailwindBinary(
-                $this->tailwind->isAvailable(),
-                $this->tailwind->getBinaryPath(),
-                $this->tailwind->getVersion()
-            ),
+            $this->evaluateTailwind(),
             $this->diagnostics->evaluateCmsDelta(
                 $cmsDeltaState['classes'],
                 $cmsDeltaState['unresolved']
             ),
             $this->diagnostics->evaluateCmsBaseline($this->cmsDelta->baselineStatuses()),
+            $this->diagnostics->evaluateWithdrawIncompletableMethods($this->resolveWithdrawIncompletableMethods()),
             $this->diagnostics->evaluateJsEngine(
                 $this->diagnostics->extractJsEngineRange($this->readRootFile(self::VITE_MANIFEST_PATH)),
                 $this->diagnostics->extractJsEngineVersion($this->readRootFile(self::VITE_INSTALLED_ENGINE_PATH))
@@ -147,6 +149,7 @@ class FrontendDoctorCommand extends Command
         }
 
         $this->renderResults($io, $results);
+        $this->reportModuleCoverage($io);
         $this->reportAdobeCommerce($io);
 
         if ($this->diagnostics->hasError($results)) {
@@ -178,10 +181,9 @@ class FrontendDoctorCommand extends Command
         return $this->prober->probe(sprintf('http://%s:%s/@vite/client', $host, $port));
     }
 
-    private function isVarnishEnabled(): bool
+    private function edgeHandlesVary(): bool
     {
-        return (int)$this->scopeConfig->getValue(self::XML_PATH_CACHING_APPLICATION)
-            === self::CACHING_APPLICATION_VARNISH;
+        return $this->edgeCacheCapabilities !== null && $this->edgeCacheCapabilities->handlesVaryAtEdge();
     }
 
     /**
@@ -206,6 +208,81 @@ class FrontendDoctorCommand extends Command
         }
 
         return [];
+    }
+
+    private function resolveWithdrawIncompletableMethods(): ?string
+    {
+        $values = [$this->scopeConfig->getValue(DevDiagnostics::WITHDRAW_INCOMPLETABLE_METHODS_PATH)];
+        foreach ($this->storeManager->getStores() as $store) {
+            $values[] = $this->scopeConfig->getValue(
+                DevDiagnostics::WITHDRAW_INCOMPLETABLE_METHODS_PATH,
+                ScopeInterface::SCOPE_STORE,
+                $store->getCode()
+            );
+        }
+
+        foreach ($values as $value) {
+            if ($value !== null && trim((string)$value) === '0') {
+                return '0';
+            }
+        }
+
+        foreach ($values as $value) {
+            if ($value !== null) {
+                return (string)$value;
+            }
+        }
+
+        return null;
+    }
+
+    private function evaluateTailwind(): CheckResult
+    {
+        try {
+            $path = $this->tailwind->getBinaryPath();
+            $available = $this->tailwind->isAvailable();
+            $version = $available ? $this->tailwind->getVersion() : '';
+        } catch (LocalizedException $e) {
+            return CheckResult::error(
+                'Tailwind CLI',
+                $e->getMessage(),
+                'Configure mage_obsidian/cms/tailwind_bin to a binary inside the Magento root (default: bin/tailwindcss).'
+            );
+        }
+
+        return $this->diagnostics->evaluateTailwindBinary(
+            $available,
+            $path,
+            $version,
+            $this->diagnostics->extractOxideVersion($this->readOxideManifest())
+        );
+    }
+
+    private function readOxideManifest(): ?string
+    {
+        foreach ([self::VITE_INSTALLED_OXIDE_PATH, self::ROOT_INSTALLED_OXIDE_PATH] as $candidate) {
+            $content = $this->readRootFile($candidate);
+            if ($content !== null) {
+                return $content;
+            }
+        }
+
+        $pnpmDir = $this->directoryList->getRoot() . '/' . self::VITE_PNPM_STORE_PATH;
+        if (!$this->fileDriver->isExists($pnpmDir) || !$this->fileDriver->isDirectory($pnpmDir)) {
+            return null;
+        }
+
+        foreach ($this->fileDriver->readDirectory($pnpmDir) as $entry) {
+            if (!str_starts_with(basename($entry), '@tailwindcss+oxide@')) {
+                continue;
+            }
+            $manifest = $entry . '/node_modules/@tailwindcss/oxide/package.json';
+            if ($this->fileDriver->isExists($manifest)) {
+                return $this->fileDriver->fileGetContents($manifest);
+            }
+        }
+
+        return null;
     }
 
     private function readRootFile(string $relativePath): ?string
@@ -405,6 +482,43 @@ class FrontendDoctorCommand extends Command
         }
 
         return $dirs;
+    }
+
+    private function reportModuleCoverage(CustomSymfonyStyle $io): void
+    {
+        if ($this->moduleCoverage === null) {
+            return;
+        }
+
+        $matrix = $this->moduleCoverage->collect();
+        $entries = $matrix['entries'] ?? [];
+        $counts = $matrix['counts'] ?? [];
+
+        $io->section('Module Coverage');
+
+        if ($entries === []) {
+            $io->text('No storefront modules detected.');
+            return;
+        }
+
+        $rows = [];
+        foreach ($entries as $entry) {
+            $providers = $entry['by'] ?? [];
+            $rows[] = [
+                $entry['module'],
+                $entry['status'],
+                $providers === [] ? '-' : implode(', ', $providers),
+            ];
+        }
+
+        $io->table(['Module', 'Status', 'Provided By'], $rows);
+        $io->text(sprintf(
+            'Coverage summary: %d covered, %d adopted, %d native-obsidian, %d uncovered.',
+            (int)($counts['covered'] ?? 0),
+            (int)($counts['adopted'] ?? 0),
+            (int)($counts['native-obsidian'] ?? 0),
+            (int)($counts['uncovered'] ?? 0)
+        ));
     }
 
     private function reportAdobeCommerce(CustomSymfonyStyle $io): void

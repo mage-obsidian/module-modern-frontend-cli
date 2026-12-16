@@ -11,10 +11,6 @@
         <arguments>
             <argument name="commands" xsi:type="array">
                 <item
-                    name="mage-obsidian-modern-frontend:config:command"
-                    xsi:type="object">MageObsidian\ModernFrontendCli\Console\Command\FrontendConfigCommand
-                </item>
-                <item
                     name="mage-obsidian-modern-frontend:hmr:command"
                     xsi:type="object">MageObsidian\ModernFrontendCli\Console\Command\FrontendHmrCommand
                 </item>
@@ -60,11 +56,14 @@
     <type name="MageObsidian\ModernFrontendCli\Console\Command\I18nCollectCommand">
         <arguments>
             <argument name="fileDriver" xsi:type="object">Magento\Framework\Filesystem\Driver\File</argument>
+            <argument name="phpExtractor" xsi:type="object">MageObsidian\ModernFrontend\Service\I18n\PhpPhraseExtractor</argument>
         </arguments>
     </type>
     <type name="MageObsidian\ModernFrontendCli\Console\Command\FrontendDoctorCommand">
         <arguments>
             <argument name="fileDriver" xsi:type="object">Magento\Framework\Filesystem\Driver\File</argument>
+            <argument name="moduleCoverage" xsi:type="object">MageObsidian\ModernFrontend\Service\Dev\ModuleCoverageProvider</argument>
+            <argument name="edgeCacheCapabilities" xsi:type="object">MageObsidian\ModernFrontend\Api\EdgeCacheCapabilitiesInterface</argument>
         </arguments>
     </type>
     <type name="MageObsidian\ModernFrontendCli\Console\Command\FrontendDevCommand">
@@ -75,6 +74,11 @@
     <type name="MageObsidian\ModernFrontendCli\Console\Command\CriticalCssCommand">
         <arguments>
             <argument name="fileDriver" xsi:type="object">Magento\Framework\Filesystem\Driver\File</argument>
+        </arguments>
+    </type>
+    <type name="MageObsidian\ModernFrontendCli\Console\Command\CmsJitCommand">
+        <arguments>
+            <argument name="pendingDelta" xsi:type="object">MageObsidian\ModernFrontend\Service\Cms\PendingDelta</argument>
         </arguments>
     </type>
 </config>
